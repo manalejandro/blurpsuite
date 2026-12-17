@@ -225,6 +225,12 @@ unit tests, and `e2e` runs all three `tests/e2e` scripts.
 - **HTTP/1.1 only.** The proxy parses HTTP/1.1 messages. HTTP/2 is not
   implemented; API calls that request HTTP/2 emit an error message and send an
   HTTP/1.1 equivalent instead.
+- **One request per client connection.** Responses are rewritten with
+  `Connection: close`; persistent/keep-alive client connections are not reused
+  yet.
+- **Bounded message framing.** Requests and responses with conflicting
+  `Content-Length`/`Transfer-Encoding` framing, or bodies larger than 16 MiB,
+  are rejected instead of being forwarded.
 - **No TLS man-in-the-middle.** `CONNECT` requests are tunnelled byte-for-byte
   without interception, so HTTPS bodies are not visible to proxy listeners or
   extensions. Outbound HTTPS requests made through the callbacks API are not

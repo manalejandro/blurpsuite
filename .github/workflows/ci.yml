@@ -32,6 +32,8 @@ jobs:
         run: bash tests/e2e/run_state_listener_test.sh
       - name: Proxy end-to-end test
         run: bash tests/e2e/run_proxy_test.sh
+      - name: Extension kit end-to-end test
+        run: bash tests/e2e/run_extension_kit_test.sh
 
   maven:
     name: Maven build

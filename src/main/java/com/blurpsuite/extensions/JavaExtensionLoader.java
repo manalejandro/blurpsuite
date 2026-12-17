@@ -55,8 +55,17 @@ public final class JavaExtensionLoader {
             throw new IOException("No concrete IBurpExtender implementation found in " + artifact
                     + (failures.isEmpty() ? "" : " (failures: " + failures + ")"));
         }
-        for (IBurpExtender extender : extenders) {
-            extender.registerExtenderCallbacks(callbacks);
+        try {
+            for (IBurpExtender extender : extenders) {
+                extender.registerExtenderCallbacks(callbacks);
+            }
+        } catch (RuntimeException | Error e) {
+            try {
+                loader.close();
+            } catch (IOException ignored) {
+                // Best effort while unwinding a failed registration.
+            }
+            throw e;
         }
         callbacks.printOutput("loaded " + extenders.size() + " Java extender(s)");
         return new LoadedJavaExtension(loader, extenders);

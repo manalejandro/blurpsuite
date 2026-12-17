@@ -159,6 +159,8 @@ public final class Scope {
         }
 
         String targetHost = url.getHost() == null ? "" : url.getHost().toLowerCase(Locale.ROOT);
+        ruleHost = bareHost(ruleHost);
+        targetHost = bareHost(targetHost);
         String targetScheme = url.getProtocol() == null ? "" : url.getProtocol().toLowerCase(Locale.ROOT);
         int targetPort = url.getPort() == -1 ? url.getDefaultPort() : url.getPort();
         if (ruleScheme != null && !ruleScheme.equals(targetScheme)) {
@@ -178,6 +180,13 @@ public final class Scope {
         }
         String targetPath = url.getPath() == null || url.getPath().isEmpty() ? "/" : url.getPath();
         return targetPath.equals(rulePath) || targetPath.startsWith(rulePath + "/");
+    }
+
+    private static String bareHost(String host) {
+        if (host.length() > 1 && host.startsWith("[") && host.endsWith("]")) {
+            return host.substring(1, host.length() - 1);
+        }
+        return host;
     }
 
     private void fireChanged() {

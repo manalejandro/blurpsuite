@@ -144,6 +144,8 @@ public final class ApiTests {
         byte[] request = helpers.buildHttpRequest(new URL("https://example.org/a?q=1"));
         eq(ByteUtil.toString(request).split("\r\n")[0], "GET /a?q=1 HTTP/1.1", "buildHttpRequest");
         check(ByteUtil.toString(request).contains("Host: example.org"), "buildHttpRequest Host header");
+        check(ByteUtil.toString(helpers.buildHttpRequest(new URL("https://example.org:80/a")))
+                .contains("Host: example.org:80"), "non-default port kept even when it is 80");
 
         IParameter parameter = helpers.buildParameter("a", "b", IParameter.PARAM_URL);
         eq(parameter.getName(), "a", "buildParameter name");
@@ -152,6 +154,60 @@ public final class ApiTests {
         eq(helpers.buildHttpService("example.org", 443, true).getProtocol(), "https",
                 "buildHttpService https");
         eq(helpers.bytesToString(ByteUtil.toBytes("abc")), "abc", "bytesToString");
+    }
+
+    public void testSaveBuffersToTempFilesKeepsResponse() {
+        BurpExtenderCallbacksImpl callbacks = callbacks();
+        IHttpRequestResponse base = new IHttpRequestResponse() {
+            @Override
+            public byte[] getRequest() {
+                return ByteUtil.toBytes("GET / HTTP/1.1\r\n\r\n");
+            }
+
+            @Override
+            public void setRequest(byte[] message) {
+            }
+
+            @Override
+            public byte[] getResponse() {
+                return ByteUtil.toBytes("HTTP/1.1 200 OK\r\n\r\nhello");
+            }
+
+            @Override
+            public void setResponse(byte[] message) {
+            }
+
+            @Override
+            public burp.IHttpService getHttpService() {
+                return new Service("example.org", 80, "http");
+            }
+
+            @Override
+            public void setHttpService(burp.IHttpService httpService) {
+            }
+
+            @Override
+            public String getComment() {
+                return "note";
+            }
+
+            @Override
+            public void setComment(String comment) {
+            }
+
+            @Override
+            public String getHighlight() {
+                return "green";
+            }
+
+            @Override
+            public void setHighlight(String color) {
+            }
+        };
+        burp.IHttpRequestResponsePersisted saved = callbacks.saveBuffersToTempFiles(base);
+        eqBytes(saved.getResponse(), base.getResponse(), "response preserved when persisting buffers");
+        eq(saved.getComment(), "note", "comment preserved when persisting buffers");
+        eq(saved.getHighlight(), "green", "highlight preserved when persisting buffers");
     }
 
     public void testHelpersAddParameter() {

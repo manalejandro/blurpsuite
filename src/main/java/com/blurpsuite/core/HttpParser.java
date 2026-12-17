@@ -80,7 +80,7 @@ public final class HttpParser {
         if (target.startsWith("http://") || target.startsWith("https://")) {
             try {
                 URL url = new URL(target);
-                return new Service(url.getHost(), url.getPort() >= 0 ? url.getPort()
+                return new Service(bareHost(url.getHost()), url.getPort() >= 0 ? url.getPort()
                         : ("https".equals(url.getProtocol()) ? 443 : 80), url.getProtocol());
             } catch (MalformedURLException ignored) {
                 // Fall through to the Host header.
@@ -98,7 +98,14 @@ public final class HttpParser {
             hostname = host.substring(0, colon);
             port = Integer.parseInt(host.substring(colon + 1));
         }
-        return new Service(hostname, port, secure ? "https" : "http");
+        return new Service(bareHost(hostname), port, secure ? "https" : "http");
+    }
+
+    private static String bareHost(String host) {
+        if (host != null && host.length() > 1 && host.startsWith("[") && host.endsWith("]")) {
+            return host.substring(1, host.length() - 1);
+        }
+        return host;
     }
 
     /** Builds the absolute URL represented by a request. */
@@ -112,6 +119,9 @@ public final class HttpParser {
             String protocol = service != null ? service.getProtocol() : "http";
             String host = service != null ? service.getHost() : "localhost";
             int port = service != null ? service.getPort() : 80;
+            if (host.contains(":") && !host.startsWith("[")) {
+                host = "[" + host + "]";
+            }
             String authority = host;
             if ((protocol.equals("http") && port != 80) || (protocol.equals("https") && port != 443)) {
                 authority += ":" + port;
@@ -137,9 +147,18 @@ public final class HttpParser {
         String[] target = (line.length > 1 ? line[1] : "/").split("\\?", 2);
         if (target.length == 2) {
             int queryStart = ByteUtil.indexOf(request, ByteUtil.toBytes("?"), false, 0, body);
-            parseUrlEncoded(request, queryStart + 1, body, IParameter.PARAM_URL, parameters);
+            int lineEnd = ByteUtil.indexOf(request, ByteUtil.toBytes("\n"), false, 0, body);
+            int queryEnd = lineEnd >= 0 ? lineEnd : body;
+            for (int i = queryStart + 1; i < queryEnd; i++) {
+                if (request[i] == ' ' || request[i] == '\t') {
+                    queryEnd = i;
+                    break;
+                }
+            }
+            parseUrlEncoded(request, queryStart + 1, queryEnd, IParameter.PARAM_URL, parameters);
         }
         parseFormParameters(request, body, request.length, parameters);
+        parseCookieParameters(request, body, parameters);
 
         String contentType = header(request, "Content-Type");
         return new RequestInfoImpl(method, requestUrl(request, service), headers, parameters,
@@ -217,6 +236,10 @@ public final class HttpParser {
                 String value = decode(data, equals + 1, i);
                 parameters.add(new ParameterImpl(name, value, type,
                         segmentStart, equals, equals + 1, i));
+            } else if (equals < 0 && i > segmentStart) {
+                String name = decode(data, segmentStart, i);
+                parameters.add(new ParameterImpl(name, "", type,
+                        segmentStart, i, i, i));
             }
             segmentStart = i + 1;
         }
@@ -254,7 +277,8 @@ public final class HttpParser {
                 continue;
             }
             if (!inString && keyStart >= 0 && keyEnd >= 0 && c == ':') {
-                String name = decode(data, keyStart + 1, keyEnd);
+                String name = new String(data, keyStart + 1, keyEnd - keyStart - 1,
+                        StandardCharsets.ISO_8859_1);
                 int p = i + 1;
                 while (p < to && Character.isWhitespace((char) (data[p] & 0xFF))) {
                     p++;
@@ -283,7 +307,7 @@ public final class HttpParser {
                     valueEnd = p;
                     i = Math.max(i, p - 1);
                 }
-                String value = decode(data, valueStart, valueEnd);
+                String value = decodeRaw(data, valueStart, valueEnd);
                 parameters.add(new ParameterImpl(name, value, IParameter.PARAM_JSON,
                         keyStart + 1, keyEnd, valueStart, valueEnd));
                 keyStart = -1;
@@ -311,12 +335,85 @@ public final class HttpParser {
             int valueEnd = ByteUtil.indexOf(data, closing, true, openEnd, to);
             if (valueEnd > openEnd) {
                 String name = new String(data, i + 1, tagEnd - i - 1, StandardCharsets.ISO_8859_1);
-                String value = new String(data, openEnd, valueEnd - openEnd, StandardCharsets.ISO_8859_1);
+                String value = decodeRaw(data, openEnd, valueEnd);
                 parameters.add(new ParameterImpl(name, value, IParameter.PARAM_XML,
                         i + 1, tagEnd, openEnd, valueEnd));
-                i = valueEnd + closing.length - 1;
+                // Keep scanning inside the element so nested parameters are found too.
+                i = openEnd - 1;
             }
         }
+    }
+
+    private static void parseCookieParameters(byte[] request, int limit, List<IParameter> parameters) {
+        int lineStart = 0;
+        while (lineStart < limit) {
+            int lineEnd = lineStart;
+            while (lineEnd < limit && request[lineEnd] != '\n') {
+                lineEnd++;
+            }
+            int contentEnd = lineEnd;
+            if (contentEnd > lineStart && request[contentEnd - 1] == '\r') {
+                contentEnd--;
+            }
+            if (startsWithIgnoreCase(request, lineStart, contentEnd, "Cookie:")) {
+                int valueStart = lineStart + "Cookie:".length();
+                while (valueStart < contentEnd && isWhitespace(request[valueStart])) {
+                    valueStart++;
+                }
+                int segmentStart = valueStart;
+                for (int i = valueStart; i <= contentEnd; i++) {
+                    if (i != contentEnd && request[i] != ';') {
+                        continue;
+                    }
+                    int start = segmentStart;
+                    int end = i;
+                    while (start < end && isWhitespace(request[start])) {
+                        start++;
+                    }
+                    while (end > start && isWhitespace(request[end - 1])) {
+                        end--;
+                    }
+                    int equals = start;
+                    while (equals < end && request[equals] != '=') {
+                        equals++;
+                    }
+                    if (equals > start && equals < end) {
+                        int nameEnd = equals;
+                        while (nameEnd > start && isWhitespace(request[nameEnd - 1])) {
+                            nameEnd--;
+                        }
+                        int valueBegin = equals + 1;
+                        while (valueBegin < end && isWhitespace(request[valueBegin])) {
+                            valueBegin++;
+                        }
+                        parameters.add(new ParameterImpl(
+                                new String(request, start, nameEnd - start, StandardCharsets.ISO_8859_1),
+                                new String(request, valueBegin, end - valueBegin,
+                                        StandardCharsets.ISO_8859_1),
+                                IParameter.PARAM_COOKIE, start, nameEnd, valueBegin, end));
+                    }
+                    segmentStart = i + 1;
+                }
+            }
+            lineStart = lineEnd + 1;
+        }
+    }
+
+    private static boolean startsWithIgnoreCase(byte[] data, int from, int to, String prefix) {
+        if (to - from < prefix.length()) {
+            return false;
+        }
+        for (int i = 0; i < prefix.length(); i++) {
+            char actual = Character.toLowerCase((char) (data[from + i] & 0xFF));
+            if (actual != Character.toLowerCase(prefix.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isWhitespace(byte value) {
+        return value == ' ' || value == '\t';
     }
 
     private static String decode(byte[] data, int from, int to) {
@@ -329,6 +426,14 @@ public final class HttpParser {
         } catch (IllegalArgumentException e) {
             return raw;
         }
+    }
+
+    /** Values from JSON/XML bodies are stored literally, not form-decoded. */
+    private static String decodeRaw(byte[] data, int from, int to) {
+        if (from < 0 || to > data.length || from >= to) {
+            return "";
+        }
+        return new String(data, from, to - from, StandardCharsets.ISO_8859_1).trim();
     }
 
     private static CookieImpl parseCookie(String setCookie) {

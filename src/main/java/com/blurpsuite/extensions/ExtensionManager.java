@@ -12,7 +12,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /** Registers, tracks and unloads Java and Python extensions. */
 public final class ExtensionManager {
@@ -20,7 +20,7 @@ public final class ExtensionManager {
     private final String[] commandLineArguments;
     private final PrintStream stdout;
     private final PrintStream stderr;
-    private final List<LoadedExtension> extensions = new ArrayList<>();
+    private final List<LoadedExtension> extensions = new CopyOnWriteArrayList<>();
     private Path pythonHome = Path.of("python");
     private String pythonExecutable = "python3";
 
@@ -41,36 +41,56 @@ public final class ExtensionManager {
     }
 
     /** Loads a Java extension from a JAR, a class directory or a single class file. */
-    public synchronized LoadedExtension loadJava(Path artifact) throws Exception {
+    public LoadedExtension loadJava(Path artifact) throws Exception {
         if (!Files.exists(artifact)) {
             throw new IOException("Extension not found: " + artifact);
         }
         BurpExtenderCallbacksImpl callbacks = newCallbacks(artifact);
-        JavaExtensionLoader.LoadedJavaExtension loaded =
-                JavaExtensionLoader.load(artifact, callbacks);
+        JavaExtensionLoader.LoadedJavaExtension loaded;
+        try {
+            loaded = JavaExtensionLoader.load(artifact, callbacks);
+        } catch (Exception e) {
+            callbacks.dispose();
+            throw e;
+        } catch (LinkageError e) {
+            callbacks.dispose();
+            throw e;
+        }
         String name = callbacks.extensionName();
         LoadedExtension entry = new LoadedExtension(proxy, name, artifact, "java", callbacks);
         entry.javaExtension = loaded;
         entry.trafficBridge = bindTraffic(callbacks);
         extensions.add(entry);
+        callbacks.setUnloadAction(() -> unloadAsync(entry));
         stdout.println("[extensions] loaded Java extension '" + name + "' from " + artifact);
         return entry;
     }
 
     /** Loads a Python extension by starting its bridge process. */
-    public synchronized LoadedExtension loadPython(Path script) throws Exception {
+    public LoadedExtension loadPython(Path script) throws Exception {
         if (!Files.exists(script)) {
             throw new IOException("Extension not found: " + script);
         }
         BurpExtenderCallbacksImpl callbacks = newCallbacks(script);
         PythonExtensionHost host = new PythonExtensionHost(callbacks, script, pythonHome,
                 pythonExecutable, commandLineArguments);
-        // Extension-initiated unloads must go through the manager so the proxy
-        // listener and loaded-extension entry are removed as well. The work is
-        // asynchronous because this handler runs on the JSON-RPC reader thread,
-        // which must stay free to read the child's replies.
-        callbacks.setUnloadAction(() -> unloadAsync(host));
-        String name = host.initialize();
+        String name;
+        try {
+            // Extension-initiated unloads must go through the manager so the proxy
+            // listener and loaded-extension entry are removed as well. The work is
+            // asynchronous because this handler runs on the JSON-RPC reader thread,
+            // which must stay free to read the child's replies.
+            callbacks.setUnloadAction(() -> unloadAsync(host));
+            name = host.initialize();
+        } catch (Exception e) {
+            host.close();
+            callbacks.dispose();
+            throw e;
+        } catch (LinkageError e) {
+            host.close();
+            callbacks.dispose();
+            throw e;
+        }
         LoadedExtension entry = new LoadedExtension(proxy, name, script, "python", callbacks);
         entry.pythonHost = host;
         // Python listeners live in the child process, so the host itself is the traffic bridge.
@@ -94,44 +114,62 @@ public final class ExtensionManager {
         return bridge;
     }
 
-    public synchronized boolean unload(String name) {
-        for (int i = 0; i < extensions.size(); i++) {
-            LoadedExtension entry = extensions.get(i);
+    public boolean unload(String name) {
+        for (LoadedExtension entry : extensions) {
             if (entry.name.equalsIgnoreCase(name) || entry.path.toString().equals(name)) {
-                entry.close();
-                extensions.remove(i);
-                stdout.println("[extensions] unloaded '" + entry.name + "'");
-                return true;
+                return unload(entry);
             }
         }
         return false;
     }
 
-    /** Starts an unload on a separate thread, safe from a JSON-RPC callback. */
+    /** Unloads exactly this instance, even when extension names are duplicated. */
+    public boolean unload(LoadedExtension entry) {
+        if (entry == null || !extensions.remove(entry)) {
+            return false;
+        }
+        entry.close();
+        stdout.println("[extensions] unloaded '" + entry.name + "'");
+        return true;
+    }
+
+    /** Starts an unload on a separate thread, safe from an extension callback. */
     private void unloadAsync(PythonExtensionHost host) {
         Thread unloader = new Thread(() -> unload(host), "blurp-python-unload");
         unloader.setDaemon(true);
         unloader.start();
     }
 
+    /** Starts an unload on a separate thread, safe from an extension callback. */
+    private void unloadAsync(LoadedExtension entry) {
+        Thread unloader = new Thread(() -> unload(entry), "blurp-extension-unload");
+        unloader.setDaemon(true);
+        unloader.start();
+    }
+
     /** Unloads the loaded extension that owns the given Python host. */
-    private synchronized boolean unload(PythonExtensionHost host) {
+    private boolean unload(PythonExtensionHost host) {
         for (LoadedExtension entry : extensions) {
             if (entry.pythonHost == host) {
-                return unload(entry.name);
+                return unload(entry);
             }
         }
         return false;
     }
 
-    public synchronized void unloadAll() {
-        for (LoadedExtension entry : extensions) {
-            entry.close();
+    public void unloadAll() {
+        for (LoadedExtension entry : new ArrayList<>(extensions)) {
+            try {
+                if (extensions.remove(entry)) {
+                    entry.close();
+                }
+            } catch (RuntimeException e) {
+                stderr.println("[extensions] failed to unload '" + entry.name + "': " + e);
+            }
         }
-        extensions.clear();
     }
 
-    public synchronized List<LoadedExtension> list() {
+    public List<LoadedExtension> list() {
         return Collections.unmodifiableList(new ArrayList<>(extensions));
     }
 

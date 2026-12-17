@@ -192,7 +192,17 @@ public final class ProxyServer {
         try (client) {
             InputStream in = client.getInputStream();
             OutputStream out = client.getOutputStream();
-            byte[] requestBytes = readMessage(in);
+            byte[] requestBytes;
+            try {
+                requestBytes = readMessage(in);
+            } catch (IOException e) {
+                try {
+                    writeResponse(out, simpleResponse(400, "Bad Request", "Malformed HTTP message"));
+                } catch (IOException ignored) {
+                    // The client may already be gone.
+                }
+                return;
+            }
             if (requestBytes.length == 0) {
                 return;
             }
@@ -233,7 +243,7 @@ public final class ProxyServer {
             if (!notifyListeners(false, exchange) || !intercept(exchange, false)) {
                 return;
             }
-            writeResponse(out, exchange.getResponse());
+            writeResponse(out, forceConnectionClose(exchange.getResponse()));
         } catch (SocketTimeoutException e) {
             System.err.println("[proxy] client timeout: " + e.getMessage());
         } catch (IOException e) {
@@ -343,20 +353,29 @@ public final class ProxyServer {
         }
         byte[] headers = headerBuffer.toByteArray();
         String headerText = com.blurpsuite.util.ByteUtil.toString(headers).toLowerCase(Locale.ROOT);
-        boolean chunked = headerText.contains("transfer-encoding:") && headerText.contains("chunked");
-        boolean hasLength = false;
-        int contentLength = 0;
+        boolean chunked = false;
+        Integer declaredLength = null;
         for (String line : headerText.split("\\r?\\n")) {
-            if (line.startsWith("content-length:")) {
-                hasLength = true;
-                try {
-                    contentLength = Integer.parseInt(line.substring(15).trim());
-                } catch (NumberFormatException ignored) {
-                    contentLength = 0;
-                }
-                break;
+            if (line.startsWith("transfer-encoding:")) {
+                chunked = line.contains("chunked");
+                continue;
             }
+            if (!line.startsWith("content-length:")) {
+                continue;
+            }
+            int parsedLength;
+            try {
+                parsedLength = Integer.parseInt(line.substring(15).trim());
+            } catch (NumberFormatException e) {
+                throw new IOException("invalid Content-Length header");
+            }
+            if (declaredLength != null && declaredLength != parsedLength) {
+                throw new IOException("conflicting Content-Length headers");
+            }
+            declaredLength = parsedLength;
         }
+        boolean hasLength = declaredLength != null;
+        int contentLength = hasLength ? declaredLength : 0;
         if (chunked && hasLength) {
             throw new IOException("conflicting Content-Length and Transfer-Encoding");
         }
@@ -414,6 +433,32 @@ public final class ProxyServer {
         return result.toString().getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
     }
 
+    /** Rewrites hop-by-hop connection headers so clients do not reuse this socket. */
+    public static byte[] forceConnectionClose(byte[] response) {
+        if (response == null || response.length == 0) {
+            return response == null ? new byte[0] : response;
+        }
+        String text = new String(response, java.nio.charset.StandardCharsets.ISO_8859_1);
+        String separator = text.contains("\r\n\r\n") ? "\r\n\r\n" : "\n\n";
+        int split = text.indexOf(separator);
+        if (split < 0) {
+            return response;
+        }
+        String lineSeparator = separator.length() == 4 ? "\r\n" : "\n";
+        List<String> kept = new ArrayList<>();
+        for (String line : text.substring(0, split).split("\\r?\\n", -1)) {
+            String lower = line.trim().toLowerCase(Locale.ROOT);
+            if (lower.startsWith("connection:") || lower.startsWith("proxy-connection:")) {
+                continue;
+            }
+            kept.add(line);
+        }
+        kept.add("Connection: close");
+        String rebuilt = String.join(lineSeparator, kept) + separator
+                + text.substring(split + separator.length());
+        return rebuilt.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+    }
+
     private static void readChunks(InputStream in, ByteArrayOutputStream out) throws IOException {
         while (true) {
             String sizeLine = readLine(in);
@@ -433,8 +478,8 @@ public final class ProxyServer {
                 }
                 break;
             }
-            if (size > MAX_MESSAGE_SIZE) {
-                throw new IOException("chunk too large");
+            if (size > MAX_MESSAGE_SIZE || out.size() + size > MAX_MESSAGE_SIZE) {
+                throw new IOException("chunked body too large");
             }
             byte[] chunk = new byte[size];
             int read = 0;
@@ -482,7 +527,10 @@ public final class ProxyServer {
             return;
         }
 
-        tunnel(client, in, out, service);
+        if (!tunnel(client, in, out, service)) {
+            writeResponse(out, simpleResponse(502, "Bad Gateway", "Upstream tunnel failed"));
+            return;
+        }
         exchange.setResponse(com.blurpsuite.util.ByteUtil.toBytes(
                 "HTTP/1.1 200 Connection Established\r\n\r\n"));
         notifyListeners(false, exchange);
@@ -506,12 +554,18 @@ public final class ProxyServer {
         if (host.isBlank() || port < 1 || port > 65535) {
             return null;
         }
+        if (host.startsWith("[") && host.endsWith("]")) {
+            host = host.substring(1, host.length() - 1);
+        }
         return new Service(host, port, "https");
     }
 
     private static java.net.URL connectUrl(Service service) {
         try {
             String authority = service.getHost();
+            if (authority.contains(":") && !authority.startsWith("[")) {
+                authority = "[" + authority + "]";
+            }
             if (service.getPort() != 443) {
                 authority += ":" + service.getPort();
             }
@@ -521,11 +575,13 @@ public final class ProxyServer {
         }
     }
 
-    private static void tunnel(Socket client, InputStream in, OutputStream out, Service service) {
+    private static boolean tunnel(Socket client, InputStream in, OutputStream out, Service service) {
+        boolean established = false;
         try {
             try (Socket upstream = new Socket(service.getHost(), service.getPort())) {
                 out.write(com.blurpsuite.util.ByteUtil.toBytes("HTTP/1.1 200 Connection Established\r\n\r\n"));
                 out.flush();
+                established = true;
                 InputStream upstreamIn = upstream.getInputStream();
                 OutputStream upstreamOut = upstream.getOutputStream();
                 Thread toUpstream = new Thread(() -> copy(in, upstreamOut), "blurp-tunnel-up");
@@ -535,11 +591,14 @@ public final class ProxyServer {
                 toUpstream.start();
                 toClient.start();
                 toClient.join();
+                return true;
             }
         } catch (IOException e) {
             System.err.println("[proxy] CONNECT to " + service + " failed: " + e.getMessage());
+            return established;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return established;
         }
     }
 

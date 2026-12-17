@@ -1,11 +1,9 @@
 package com.blurpsuite.extensions;
 
 import burp.IBurpExtenderCallbacks;
-import burp.ICookie;
 import burp.IHttpRequestResponse;
 import burp.IHttpService;
 import burp.IInterceptedProxyMessage;
-import burp.IScanIssue;
 import com.blurpsuite.api.BurpExtenderCallbacksImpl;
 import com.blurpsuite.core.HttpExchange;
 import com.blurpsuite.core.Service;
@@ -13,19 +11,14 @@ import com.blurpsuite.core.TrafficListener;
 import com.blurpsuite.util.Json;
 
 import java.io.IOException;
-import java.net.MalformedURLException;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.Collections;
-import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 /** Runs a Python extension in a child process and bridges proxy traffic to it. */
 public final class PythonExtensionHost implements TrafficListener, AutoCloseable {
@@ -34,10 +27,10 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
     private final BurpExtenderCallbacksImpl callbacks;
     private final Process process;
     private final JrpcConnection rpc;
-    private final AtomicReference<HttpExchange> currentExchange = new AtomicReference<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Path script;
     private volatile String extensionName = "Python extension";
+    private volatile boolean hasProxyListeners;
     private volatile boolean hasHttpListeners;
     private volatile Runnable scopeNotification;
 
@@ -49,7 +42,12 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
 
         ProcessBuilder builder = new ProcessBuilder(pythonExecutable, "-m", "blurp.bridge",
                 this.script.toString());
-        builder.environment().put("PYTHONPATH", pythonHome.toAbsolutePath().normalize().toString());
+        String existingPath = builder.environment().get("PYTHONPATH");
+        String pythonPath = pythonHome.toAbsolutePath().normalize().toString();
+        if (existingPath != null && !existingPath.isBlank()) {
+            pythonPath += java.io.File.pathSeparator + existingPath;
+        }
+        builder.environment().put("PYTHONPATH", pythonPath);
         builder.environment().put("BLURP_EXTENSION_ARGS",
                 Json.write(Arrays.asList(extensionArguments)));
         builder.redirectErrorStream(false);
@@ -64,6 +62,7 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
         Map<String, Object> reply = rpc.request("get_extension_info", Json.obj());
         extensionName = Json.string(reply.get("name"), script.getFileName().toString());
         callbacks.setExtensionName(extensionName);
+        hasProxyListeners = Json.integer(reply.get("proxyListeners"), 0) > 0;
         hasHttpListeners = Json.integer(reply.get("httpListeners"), 0) > 0;
         updateScopeListenerRegistration(Json.integer(reply.get("scopeListeners"), 0) > 0);
         return extensionName;
@@ -74,20 +73,24 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
     }
 
     @Override
-    public boolean onMessage(boolean messageIsRequest, HttpExchange exchange) {
-        currentExchange.set(exchange);
+    public synchronized boolean onMessage(boolean messageIsRequest, HttpExchange exchange) {
+        // The Python bridge serves one message at a time over a single JSON-RPC
+        // pipe. Serializing here keeps extension callbacks from interleaving and
+        // prevents concurrent traffic threads from racing host-side state.
         try {
             Map<String, Object> reply = Json.obj();
             int action = IInterceptedProxyMessage.ACTION_FOLLOW_RULES;
             // Rehook actions ask Burp to pass the modified message through the
             // proxy listeners again. Bound the loop so a buggy extension cannot
             // deadlock the proxy by rehooking forever.
-            for (int pass = 0; pass <= MAX_REHOOK_PASSES; pass++) {
-                reply = rpc.request("on_proxy_message", proxyParams(messageIsRequest, exchange));
-                applyReply(messageIsRequest, exchange, reply);
-                action = Json.integer(reply.get("action"), IInterceptedProxyMessage.ACTION_FOLLOW_RULES);
-                if (!isRehookAction(action) || pass == MAX_REHOOK_PASSES) {
-                    break;
+            if (hasProxyListeners) {
+                for (int pass = 0; pass <= MAX_REHOOK_PASSES; pass++) {
+                    reply = rpc.request("on_proxy_message", proxyParams(messageIsRequest, exchange));
+                    applyReply(messageIsRequest, exchange, reply);
+                    action = Json.integer(reply.get("action"), IInterceptedProxyMessage.ACTION_FOLLOW_RULES);
+                    if (!isRehookAction(action) || pass == MAX_REHOOK_PASSES) {
+                        break;
+                    }
                 }
             }
 
@@ -108,8 +111,16 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
             boolean drop = Boolean.TRUE.equals(reply.get("drop"))
                     || action == IInterceptedProxyMessage.ACTION_DROP;
             return !drop;
-        } finally {
-            currentExchange.set(null);
+        } catch (RuntimeException e) {
+            // A dead or overloaded child must not take the proxy down with it.
+            // Stop paying a timeout on every subsequent message; the UI can
+            // unload or reload the extension explicitly.
+            hasProxyListeners = false;
+            hasHttpListeners = false;
+            updateScopeListenerRegistration(false);
+            callbacks.printError("Python message bridge failed; listeners disabled: "
+                    + e.getMessage());
+            return true;
         }
     }
 
@@ -177,36 +188,12 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
                 hasHttpListeners = Json.integer(params.get("count"), 0) > 0;
                 yield true;
             }
+            case "set_proxy_listener_count" -> {
+                hasProxyListeners = Json.integer(params.get("count"), 0) > 0;
+                yield true;
+            }
             case "set_scope_listener_count" -> {
                 updateScopeListenerRegistration(Json.integer(params.get("count"), 0) > 0);
-                yield true;
-            }
-            case "set_request" -> {
-                HttpExchange exchange = currentExchange.get();
-                if (exchange != null) {
-                    exchange.setRequest(decode(Json.string(params.get("data"), "")));
-                }
-                yield true;
-            }
-            case "set_response" -> {
-                HttpExchange exchange = currentExchange.get();
-                if (exchange != null) {
-                    exchange.setResponse(decode(Json.string(params.get("data"), "")));
-                }
-                yield true;
-            }
-            case "set_comment" -> {
-                HttpExchange exchange = currentExchange.get();
-                if (exchange != null) {
-                    exchange.setComment(Json.string(params.get("value"), ""));
-                }
-                yield true;
-            }
-            case "set_highlight" -> {
-                HttpExchange exchange = currentExchange.get();
-                if (exchange != null) {
-                    exchange.setHighlight(Json.string(params.get("value"), ""));
-                }
                 yield true;
             }
             case "is_in_scope" -> {
@@ -259,6 +246,8 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
                     row.put("response", encode(item.getResponse()));
                     row.put("comment", item.getComment() == null ? "" : item.getComment());
                     row.put("highlight", item.getHighlight() == null ? "" : item.getHighlight());
+                    row.put("reference", item instanceof HttpExchange exchange
+                            ? exchange.reference() : 0);
                     if (item.getHttpService() != null) {
                         row.put("service", serviceMap(item.getHttpService()));
                     }
@@ -291,7 +280,16 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
                 yield true;
             }
             case "exit_suite" -> {
-                callbacks.printOutput("exitSuite requested by Python extension (ignored)");
+                if (Boolean.TRUE.equals(params.get("prompt"))) {
+                    callbacks.printOutput(
+                            "exitSuite(promptUser=true) ignored in headless callback context");
+                } else {
+                    // Leave the reader thread free so shutdown hooks can still
+                    // exchange the final on_unloaded notification with the child.
+                    Thread exit = new Thread(() -> System.exit(0), "blurp-python-exit");
+                    exit.setDaemon(true);
+                    exit.start();
+                }
                 yield true;
             }
             case "unload_extension" -> {
@@ -305,7 +303,7 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
         };
     }
 
-    private void updateScopeListenerRegistration(boolean needed) {
+    private synchronized void updateScopeListenerRegistration(boolean needed) {
         if (needed && scopeNotification == null) {
             Runnable notification = () -> rpc.notify("on_scope_changed", Json.obj());
             scopeNotification = notification;
@@ -346,10 +344,7 @@ public final class PythonExtensionHost implements TrafficListener, AutoCloseable
         if (!closed.compareAndSet(false, true)) {
             return;
         }
-        if (scopeNotification != null) {
-            callbacks.scope().removeChangeListener(scopeNotification);
-            scopeNotification = null;
-        }
+        updateScopeListenerRegistration(false);
         try {
             // Wait for the child to run IExtensionStateListener callbacks before
             // tearing down the pipe, so notification is deterministic.

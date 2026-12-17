@@ -10,6 +10,7 @@ import burp.IScannerInsertionPoint;
 import com.blurpsuite.core.HttpParser;
 import com.blurpsuite.core.Service;
 import com.blurpsuite.util.ByteUtil;
+import com.blurpsuite.util.Json;
 
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -69,7 +70,7 @@ public final class ExtensionHelpersImpl implements IExtensionHelpers {
 
     @Override
     public String base64Encode(String data) {
-        return base64Encode(data.getBytes(StandardCharsets.UTF_8));
+        return base64Encode(ByteUtil.toBytes(data));
     }
 
     @Override
@@ -94,7 +95,13 @@ public final class ExtensionHelpersImpl implements IExtensionHelpers {
             path += "?" + url.getQuery();
         }
         int port = url.getPort() >= 0 ? url.getPort() : ("https".equals(url.getProtocol()) ? 443 : 80);
-        String authority = url.getHost() + ((port == 80 || port == 443) ? "" : ":" + port);
+        String host = url.getHost();
+        if (host.contains(":") && !host.startsWith("[")) {
+            host = "[" + host + "]";
+        }
+        boolean defaultPort = ("https".equals(url.getProtocol()) && port == 443)
+                || ("http".equals(url.getProtocol()) && port == 80);
+        String authority = host + (defaultPort ? "" : ":" + port);
         return ByteUtil.toBytes("GET " + path + " HTTP/1.1\r\nHost: " + authority
                 + "\r\nUser-Agent: Blurp Suite\r\nAccept: */*\r\nConnection: close\r\n\r\n");
     }
@@ -164,19 +171,141 @@ public final class ExtensionHelpersImpl implements IExtensionHelpers {
             }
             return ByteUtil.toBytes(head + body);
         }
+        if (parameter.getType() == IParameter.PARAM_JSON) {
+            return addStructuredParameter(head, body, parameter, true);
+        }
+        if (parameter.getType() == IParameter.PARAM_XML) {
+            return addStructuredParameter(head, body, parameter, false);
+        }
         String newBody = body.isEmpty() ? encoded : body + "&" + encoded;
         head = updateContentLength(head, ByteUtil.toBytes(newBody).length);
         return ByteUtil.toBytes(head + newBody);
     }
 
+    private static byte[] addStructuredParameter(String head, String body, IParameter parameter,
+                                                 boolean json) {
+        String trimmed = body.stripTrailing();
+        String trailing = body.substring(trimmed.length());
+        String member;
+        String updatedBody;
+        if (json) {
+            int close = trimmed.lastIndexOf('}');
+            if (close < 0) {
+                return ByteUtil.toBytes(head + body);
+            }
+            member = Json.write(parameter.getName()) + ":" + Json.write(parameter.getValue());
+            String before = trimmed.substring(0, close);
+            String separator = before.stripTrailing().endsWith("{") ? "" : ",";
+            updatedBody = before + separator + member + trimmed.substring(close) + trailing;
+        } else {
+            int close = trimmed.lastIndexOf("</");
+            if (close < 0) {
+                return ByteUtil.toBytes(head + body);
+            }
+            String name = xmlEscape(parameter.getName());
+            member = "<" + name + ">" + xmlEscape(parameter.getValue()) + "</" + name + ">";
+            updatedBody = trimmed.substring(0, close) + member + trimmed.substring(close) + trailing;
+        }
+        head = updateContentLength(head, ByteUtil.toBytes(updatedBody).length);
+        return ByteUtil.toBytes(head + updatedBody);
+    }
+
+    private static String xmlEscape(String value) {
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
     @Override
     public byte[] updateParameter(byte[] request, IParameter parameter) {
-        return replaceParameter(request, parameter, urlEncode(parameter.getValue()));
+        IParameter target = parameter;
+        if (parameter.getValueStart() < 0 || parameter.getValueEnd() < 0) {
+            IParameter located = locateParameter(request, parameter);
+            if (located != null) {
+                target = located;
+            }
+        }
+        byte type = target.getType();
+        boolean literal = type == IParameter.PARAM_JSON || type == IParameter.PARAM_XML
+                || type == IParameter.PARAM_XML_ATTR || type == IParameter.PARAM_MULTIPART_ATTR;
+        return replaceParameter(request, target,
+                literal ? parameter.getValue() : urlEncode(parameter.getValue()));
+    }
+
+    private static IParameter locateParameter(byte[] request, IParameter parameter) {
+        for (IParameter candidate : HttpParser.analyzeRequest(request,
+                HttpParser.resolveService(request, null), null).getParameters()) {
+            if (candidate.getName().equals(parameter.getName())
+                    && candidate.getType() == parameter.getType()) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     @Override
     public byte[] removeParameter(byte[] request, IParameter parameter) {
-        return replaceParameter(request, parameter, "");
+        IParameter target = parameter;
+        if (target.getNameStart() < 0 || target.getValueEnd() < 0) {
+            IParameter located = locateParameter(request, target);
+            if (located != null) {
+                target = located;
+            }
+        }
+        byte type = target.getType();
+        if (type == IParameter.PARAM_URL || type == IParameter.PARAM_BODY) {
+            int start = target.getNameStart();
+            int end = target.getValueEnd();
+            if (start >= 0 && end >= start && end <= request.length) {
+                int removeStart = start;
+                int removeEnd = end;
+                if (removeEnd < request.length && request[removeEnd] == '&') {
+                    removeEnd++;
+                } else if (removeStart > 0 && request[removeStart - 1] == '&') {
+                    removeStart--;
+                }
+                byte[] updated = ByteUtil.concat(
+                        ByteUtil.copyOfRange(request, 0, removeStart),
+                        ByteUtil.copyOfRange(request, removeEnd, request.length));
+                return refreshContentLength(updated);
+            }
+        }
+        if (type == IParameter.PARAM_COOKIE) {
+            int start = target.getNameStart();
+            int end = target.getValueEnd();
+            if (start >= 0 && end >= start && end <= request.length) {
+                int removeStart = start;
+                int removeEnd = end;
+                if (removeEnd < request.length && request[removeEnd] == ';') {
+                    removeEnd++;
+                    while (removeEnd < request.length && (request[removeEnd] == ' '
+                            || request[removeEnd] == '\t')) {
+                        removeEnd++;
+                    }
+                } else if (removeStart > 0 && request[removeStart - 1] == ';') {
+                    removeStart--;
+                    while (removeStart > 0 && (request[removeStart - 1] == ' '
+                            || request[removeStart - 1] == '\t')) {
+                        removeStart--;
+                    }
+                } else {
+                    int probe = removeStart;
+                    while (probe > 0 && (request[probe - 1] == ' ' || request[probe - 1] == '\t')) {
+                        probe--;
+                    }
+                    if (probe > 0 && request[probe - 1] == ';') {
+                        removeStart = probe - 1;
+                        while (removeStart > 0 && (request[removeStart - 1] == ' '
+                                || request[removeStart - 1] == '\t')) {
+                            removeStart--;
+                        }
+                    }
+                }
+                byte[] updated = ByteUtil.concat(
+                        ByteUtil.copyOfRange(request, 0, removeStart),
+                        ByteUtil.copyOfRange(request, removeEnd, request.length));
+                return refreshContentLength(updated);
+            }
+        }
+        return replaceParameter(request, target, "");
     }
 
     @Override
@@ -241,6 +370,8 @@ public final class ExtensionHelpersImpl implements IExtensionHelpers {
             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
                     || c == '-' || c == '_' || c == '.' || c == '~') {
                 encoded.append((char) c);
+            } else if (c == ' ') {
+                encoded.append('+');
             } else {
                 encoded.append('%').append(HEX[c >> 4]).append(HEX[c & 0x0F]);
             }
@@ -255,11 +386,24 @@ public final class ExtensionHelpersImpl implements IExtensionHelpers {
         byte[] prefix = ByteUtil.copyOfRange(request, 0, parameter.getValueStart());
         byte[] suffix = ByteUtil.copyOfRange(request, parameter.getValueEnd(), request.length);
         byte[] result = ByteUtil.concat(ByteUtil.concat(prefix, ByteUtil.toBytes(replacement)), suffix);
-        String text = ByteUtil.toString(result);
-        int headerEnd = headerEndIndex(text);
-        String head = updateContentLength(text.substring(0, headerEnd),
-                ByteUtil.toBytes(text.substring(headerEnd)).length);
-        return ByteUtil.toBytes(head + text.substring(headerEnd));
+        return refreshContentLength(result);
+    }
+
+    private static byte[] refreshContentLength(byte[] message) {
+        String text = ByteUtil.toString(message);
+        int index = text.indexOf("\r\n\r\n");
+        int separatorLength = 4;
+        if (index < 0) {
+            index = text.indexOf("\n\n");
+            separatorLength = 2;
+        }
+        if (index < 0) {
+            return message;
+        }
+        int bodyStart = index + separatorLength;
+        String head = updateContentLength(text.substring(0, bodyStart),
+                message.length - bodyStart);
+        return ByteUtil.toBytes(head + text.substring(bodyStart));
     }
 
     private static int headerEndIndex(String text) {

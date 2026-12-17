@@ -27,6 +27,20 @@ public final class JrpcConnectionTests {
                 "{\"id\":null,\"method\":\"printOutput\",\"params\":{\"message\":\"hello\"}}\n");
     }
 
+    public void testRequestFailsFastAfterClose() {
+        FakeProcess process = new FakeProcess(new ByteArrayInputStream(new byte[0]),
+                new ByteArrayOutputStream());
+        JrpcConnection connection = new JrpcConnection(process, (method, params) -> "ok");
+        connection.close();
+        boolean failed = false;
+        try {
+            connection.request("ping", new java.util.LinkedHashMap<>());
+        } catch (IllegalStateException expected) {
+            failed = true;
+        }
+        check(failed, "requests fail immediately after the connection closes");
+    }
+
     private static void assertNotificationDispatchedWithoutReply(String notification) throws Exception {
         String frames = notification + "{\"id\":42,\"method\":\"ping\",\"params\":{}}\n";
         ByteArrayOutputStream written = new ByteArrayOutputStream();

@@ -721,9 +721,18 @@ public final class BurpExtenderCallbacksImpl implements IBurpExtenderCallbacks {
     @Override
     public IHttpRequestResponsePersisted saveBuffersToTempFiles(IHttpRequestResponse httpRequestResponse) {
         // HttpExchange keeps buffers in memory and implements the persisted contract.
-        return httpRequestResponse instanceof IHttpRequestResponsePersisted persisted
-                ? persisted : new HttpExchange(System.nanoTime(), httpRequestResponse.getRequest(),
+        if (httpRequestResponse instanceof IHttpRequestResponsePersisted persisted) {
+            return persisted;
+        }
+        HttpExchange copy = new HttpExchange(System.nanoTime(), httpRequestResponse.getRequest(),
                 httpRequestResponse.getHttpService(), "persisted", "");
+        copy.setResponse(httpRequestResponse.getResponse());
+        copy.setComment(httpRequestResponse.getComment());
+        copy.setHighlight(httpRequestResponse.getHighlight());
+        if (httpRequestResponse instanceof IHttpRequestResponseWithMarkers markers) {
+            copy.setMarkers(markers.getRequestMarkers(), markers.getResponseMarkers());
+        }
+        return copy;
     }
 
     @Override

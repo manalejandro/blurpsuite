@@ -48,6 +48,9 @@ public final class JrpcConnection implements AutoCloseable {
     /** Sends a request and waits for the peer's reply. */
     @SuppressWarnings("unchecked")
     public Map<String, Object> request(String method, Map<String, Object> params) {
+        if (!running) {
+            throw new IllegalStateException("Python extension connection is closed");
+        }
         int id = nextId.getAndIncrement();
         CompletableFuture<Map<String, Object>> future = new CompletableFuture<>();
         pending.put(id, future);
@@ -76,6 +79,9 @@ public final class JrpcConnection implements AutoCloseable {
     }
 
     private synchronized void send(Integer id, String method, Map<String, Object> params) {
+        if (!running) {
+            throw new IllegalStateException("Python extension connection is closed");
+        }
         Map<String, Object> message = Json.obj();
         if (id != null) {
             message.put("id", id);
@@ -200,5 +206,9 @@ public final class JrpcConnection implements AutoCloseable {
         } catch (IOException ignored) {
             // Best effort.
         }
+        for (CompletableFuture<Map<String, Object>> future : pending.values()) {
+            future.completeExceptionally(new IllegalStateException("Python extension connection closed"));
+        }
+        pending.clear();
     }
 }

@@ -39,6 +39,7 @@ public final class HistoryPanel extends JPanel {
     private final JTextArea requestArea = new JTextArea();
     private final JTextArea responseArea = new JTextArea();
     private final transient java.util.List<HttpExchange> displayed = new java.util.ArrayList<>();
+    private long lastSignature = Long.MIN_VALUE;
 
     public HistoryPanel(ProxyServer proxy) {
         this.proxy = proxy;
@@ -78,9 +79,16 @@ public final class HistoryPanel extends JPanel {
 
     private void refresh() {
         List<HttpExchange> items = proxy.recentHistory(1000);
-        if (items.size() == displayed.size()) {
+        long signature = 17;
+        for (HttpExchange item : items) {
+            signature = signature * 31 + item.reference() * 31 + item.getResponse().length
+                    + (item.getComment() == null ? 0 : item.getComment().hashCode());
+        }
+        if (items.size() == displayed.size() && signature == lastSignature) {
             return;
         }
+        Long selected = selectedReference();
+        lastSignature = signature;
         displayed.clear();
         displayed.addAll(items);
         model.setRowCount(0);
@@ -104,6 +112,22 @@ public final class HistoryPanel extends JPanel {
                     exchange.getComment() == null ? "" : exchange.getComment()
             });
         }
+        if (selected != null) {
+            for (int view = 0; view < model.getRowCount(); view++) {
+                if (items.get(table.convertRowIndexToModel(view)).reference() == selected) {
+                    table.setRowSelectionInterval(view, view);
+                    break;
+                }
+            }
+        }
+    }
+
+    private Long selectedReference() {
+        int row = table.getSelectedRow();
+        if (row < 0 || row >= displayed.size()) {
+            return null;
+        }
+        return displayed.get(table.convertRowIndexToModel(row)).reference();
     }
 
     private void showSelected() {

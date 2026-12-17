@@ -6,7 +6,6 @@ import base64
 import json
 import re
 import urllib.parse
-from datetime import datetime
 from http.cookies import SimpleCookie
 from typing import Any, Iterable
 
@@ -382,6 +381,22 @@ def _body_offset(message: bytes) -> int:
     return index + 2 if index >= 0 else len(message)
 
 
+def _refresh_content_length(message: bytes) -> bytes:
+    index = message.find(b"\r\n\r\n")
+    separator = 4
+    if index < 0:
+        index = message.find(b"\n\n")
+        separator = 2
+    if index < 0:
+        return message
+    body_start = index + separator
+    body_length = len(message) - body_start
+    head = re.sub(rb"(?im)^(Content-Length:)\s*\d+",
+                  lambda match: match.group(1) + b" " + str(body_length).encode("ascii"),
+                  message[:body_start])
+    return head + message[body_start:]
+
+
 def _headers(message: bytes) -> list[str]:
     head = _text(message[:_body_offset(message)])
     lines = head.splitlines()
@@ -396,6 +411,171 @@ def _header(message: bytes, name: str) -> str | None:
     return None
 
 
+def _url_encoded_parameters(data: bytes, start: int, end: int, kind: int) -> list[Parameter]:
+    parameters: list[Parameter] = []
+    segment_start = start
+    for index in range(start, end + 1):
+        if index != end and data[index] != 0x26:  # '&'
+            continue
+        equals = data.find(b"=", segment_start, index)
+        if equals > segment_start:
+            name = urllib.parse.unquote_plus(_text(data[segment_start:equals]))
+            value = urllib.parse.unquote_plus(_text(data[equals + 1:index]))
+            parameters.append(Parameter(name, value, kind,
+                                        segment_start, equals, equals + 1, index))
+        elif equals < 0 and index > segment_start:
+            name = urllib.parse.unquote_plus(_text(data[segment_start:index]))
+            parameters.append(Parameter(name, "", kind,
+                                        segment_start, index, index, index))
+        segment_start = index + 1
+    return parameters
+
+
+def _query_parameters(data: bytes, line_end: int) -> list[Parameter]:
+    first_space = data.find(b" ")
+    if first_space < 0 or first_space >= line_end:
+        return []
+    target_start = first_space + 1
+    target_end = data.find(b" ", target_start, line_end)
+    if target_end < 0:
+        target_end = line_end
+    question = data.find(b"?", target_start, target_end)
+    if question < 0:
+        return []
+    return _url_encoded_parameters(data, question + 1, target_end, Parameter.PARAM_URL)
+
+
+def _json_parameters(data: bytes, start: int, end: int) -> list[Parameter]:
+    parameters: list[Parameter] = []
+    in_string = False
+    escaped = False
+    key_start = -1
+    key_end = -1
+    index = start
+    while index < end:
+        char = data[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if char == 0x5C and in_string:  # backslash
+            escaped = True
+            index += 1
+            continue
+        if char == 0x22:  # quote
+            if in_string:
+                if key_start >= 0 and key_end < 0:
+                    key_end = index
+                in_string = False
+            else:
+                in_string = True
+                if key_start < 0:
+                    key_start = index
+            index += 1
+            continue
+        if not in_string and key_start >= 0 and key_end >= 0 and char == 0x3A:  # ':'
+            name = _text(data[key_start + 1:key_end])
+            cursor = index + 1
+            while cursor < end and chr(data[cursor]).isspace():
+                cursor += 1
+            value_start = cursor
+            if cursor < end and data[cursor] == 0x22:
+                cursor += 1
+                value_start = cursor
+                while cursor < end:
+                    if data[cursor] == 0x5C and cursor + 1 < end:
+                        cursor += 2
+                        continue
+                    if data[cursor] == 0x22:
+                        break
+                    cursor += 1
+                value_end = min(cursor, end)
+                index = value_end
+            else:
+                while cursor < end and data[cursor] not in (0x2C, 0x7D):  # ',' '}'
+                    cursor += 1
+                value_end = cursor
+                index = max(index, cursor - 1)
+            value = _text(data[value_start:value_end]).strip()
+            parameters.append(Parameter(name, value, Parameter.PARAM_JSON,
+                                        key_start + 1, key_end, value_start, value_end))
+            key_start = -1
+            key_end = -1
+        index += 1
+    return parameters
+
+
+def _xml_parameters(data: bytes, start: int, end: int) -> list[Parameter]:
+    parameters: list[Parameter] = []
+    index = start
+    while index < end - 1:
+        if data[index] != 0x3C or data[index + 1] in (0x2F, 0x3F, 0x21):  # '<' and /?!
+            index += 1
+            continue
+        tag_end = index + 1
+        while tag_end < end and data[tag_end] not in (0x3E, 0x20):  # '>' ' '
+            tag_end += 1
+        close_tag = tag_end
+        while close_tag < end and data[close_tag] != 0x3E:
+            close_tag += 1
+        open_end = close_tag + 1 if close_tag < end else end
+        name = _text(data[index + 1:tag_end])
+        closing = ("</" + name + ">").encode("latin-1")
+        value_end = data.find(closing, open_end, end)
+        if value_end > open_end:
+            parameters.append(Parameter(name, _text(data[open_end:value_end]).strip(),
+                                        Parameter.PARAM_XML, index + 1, tag_end,
+                                        open_end, value_end))
+            # Keep scanning inside the element so nested parameters are found too.
+            index = open_end
+            continue
+        index += 1
+    return parameters
+
+
+def _xml_escape(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _cookie_parameters(data: bytes, limit: int) -> list[Parameter]:
+    parameters: list[Parameter] = []
+    line_start = 0
+    while line_start < limit:
+        line_end = data.find(b"\n", line_start, limit)
+        if line_end < 0:
+            line_end = limit
+        content_end = line_end
+        if content_end > line_start and data[content_end - 1:content_end] == b"\r":
+            content_end -= 1
+        if data[line_start:line_start + 7].lower() == b"cookie:":
+            value_start = line_start + 7
+            while value_start < content_end and data[value_start] in (0x20, 0x09):
+                value_start += 1
+            segment_start = value_start
+            for index in range(value_start, content_end + 1):
+                if index != content_end and data[index:index + 1] != b";":
+                    continue
+                start, end = segment_start, index
+                while start < end and data[start] in (0x20, 0x09):
+                    start += 1
+                while end > start and data[end - 1] in (0x20, 0x09):
+                    end -= 1
+                equals = data.find(b"=", start, end)
+                if equals > start and equals < end:
+                    name_end = equals
+                    while name_end > start and data[name_end - 1] in (0x20, 0x09):
+                        name_end -= 1
+                    value_begin = equals + 1
+                    while value_begin < end and data[value_begin] in (0x20, 0x09):
+                        value_begin += 1
+                    parameters.append(Parameter(
+                        _text(data[start:name_end]), _text(data[value_begin:end]),
+                        Parameter.PARAM_COOKIE, start, name_end, value_begin, end))
+                segment_start = index + 1
+        line_start = line_end + 1
+    return parameters
+
+
 class Helpers:
     """Pure-Python implementation of the common extension helper methods."""
 
@@ -406,7 +586,10 @@ class Helpers:
             request = request.getRequest()
         data = request if isinstance(request, bytes) else _text(request).encode("latin-1")
         offset = _body_offset(data)
-        line = _text(data[:data.find(b"\n") if b"\n" in data else offset]).strip()
+        line_end = data.find(b"\n")
+        if line_end < 0:
+            line_end = offset
+        line = _text(data[:line_end]).strip()
         parts = line.split()
         method = parts[0] if parts else "GET"
         target = parts[1] if len(parts) > 1 else "/"
@@ -414,34 +597,25 @@ class Helpers:
         scheme = service.getProtocol() if service else "http"
         host = service.getHost() if service else (_header(data, "Host") or "localhost")
         port = service.getPort() if service else 80
-        authority = host if port in (80, 443) else f"{host}:{port}"
+        if service is not None and ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        default_port = 443 if scheme == "https" else 80
+        authority = host if port == default_port else f"{host}:{port}"
         url = target if target.startswith("http") else f"{scheme}://{authority}{target}"
 
-        parameters: list[Parameter] = []
-        if "?" in target:
-            query = target.split("?", 1)[1]
-            for pair in query.split("&"):
-                name, _, value = pair.partition("=")
-                parameters.append(Parameter(self.urlDecode(name), self.urlDecode(value),
-                                            Parameter.PARAM_URL))
+        parameters = _query_parameters(data, line_end)
         content_type = _header(data, "Content-Type") or ""
-        if "x-www-form-urlencoded" in content_type.lower():
-            for pair in _text(data[offset:]).split("&"):
-                name, _, value = pair.partition("=")
-                if name:
-                    parameters.append(Parameter(self.urlDecode(name), self.urlDecode(value),
-                                                Parameter.PARAM_BODY))
-        elif "json" in content_type.lower():
-            try:
-                parsed = json.loads(_text(data[offset:]))
-                if isinstance(parsed, dict):
-                    for key, value in parsed.items():
-                        parameters.append(Parameter(key, str(value), Parameter.PARAM_JSON))
-            except (ValueError, TypeError):
-                pass
+        lower = content_type.lower()
+        if "x-www-form-urlencoded" in lower:
+            parameters.extend(_url_encoded_parameters(data, offset, len(data),
+                                                      Parameter.PARAM_BODY))
+        elif "json" in lower:
+            parameters.extend(_json_parameters(data, offset, len(data)))
+        elif "xml" in lower:
+            parameters.extend(_xml_parameters(data, offset, len(data)))
+        parameters.extend(_cookie_parameters(data, offset))
 
         kind = RequestInfo.CONTENT_TYPE_NONE
-        lower = content_type.lower()
         if "urlencoded" in lower:
             kind = RequestInfo.CONTENT_TYPE_URL_ENCODED
         elif "multipart" in lower:
@@ -487,10 +661,12 @@ class Helpers:
         inferred = "UNKNOWN"
         if body.startswith("<!doctype html") or body.startswith("<html"):
             inferred = "HTML"
-        elif body.startswith("<?xml") or body.startswith("<svg"):
+        elif body.startswith("<?xml") or body.startswith("<rss") or body.startswith("<svg"):
             inferred = "XML"
         elif body.startswith("{") or body.startswith("["):
             inferred = "JSON"
+        elif body.startswith("function") or "var " in body:
+            inferred = "SCRIPT"
         return ResponseInfo(status, headers, cookies, offset, stated, inferred)
 
     def base64Encode(self, data) -> str:
@@ -546,9 +722,13 @@ class Helpers:
         path = parts.path or "/"
         if parts.query:
             path += "?" + parts.query
-        port = parts.port or (443 if parts.scheme == "https" else 80)
+        scheme = parts.scheme or "http"
+        default_port = 443 if scheme == "https" else 80
+        port = parts.port if parts.port is not None else default_port
         authority = parts.hostname or "localhost"
-        if port not in (80, 443):
+        if ":" in authority and not authority.startswith("["):
+            authority = f"[{authority}]"
+        if port != default_port:
             authority += f":{port}"
         return (f"GET {path} HTTP/1.1\r\nHost: {authority}\r\n"
                 "User-Agent: Blurp Suite\r\nAccept: */*\r\nConnection: close\r\n\r\n").encode("latin-1")
@@ -576,29 +756,100 @@ class Helpers:
                 lines = head.splitlines(keepends=True)
                 lines.insert(1, f"Cookie: {pair}\r\n")
                 head = "".join(lines)
+        elif parameter.getType() == Parameter.PARAM_JSON:
+            body = self._add_json_parameter(body, parameter)
+        elif parameter.getType() == Parameter.PARAM_XML:
+            body = self._add_xml_parameter(body, parameter)
         else:
             body = pair if not body else f"{body}&{pair}"
         head = re.sub(r"(?im)^(Content-Length:)\s*\d+",
                       rf"\1 {len(body.encode('latin-1'))}", head)
         return (head + body).encode("latin-1")
 
+    @staticmethod
+    def _add_json_parameter(body: str, parameter: Parameter) -> str:
+        trimmed, trailing = body.rstrip(), body[len(body.rstrip()):]
+        close = trimmed.rfind("}")
+        if close < 0:
+            return body
+        member = (json.dumps(parameter.getName(), ensure_ascii=False) + ":"
+                  + json.dumps(parameter.getValue(), ensure_ascii=False))
+        before = trimmed[:close]
+        separator = "" if before.rstrip().endswith("{") else ","
+        return before + separator + member + trimmed[close:] + trailing
+
+    @staticmethod
+    def _add_xml_parameter(body: str, parameter: Parameter) -> str:
+        trimmed, trailing = body.rstrip(), body[len(body.rstrip()):]
+        close = trimmed.rfind("</")
+        if close < 0:
+            return body
+        name = _xml_escape(parameter.getName())
+        member = f"<{name}>{_xml_escape(parameter.getValue())}</{name}>"
+        return trimmed[:close] + member + trimmed[close:] + trailing
+
     def updateParameter(self, request: bytes, parameter: Parameter) -> bytes:
-        return self._replace_parameter(request, parameter,
-                                       self.urlEncode(parameter.getValue()))
+        target = parameter
+        if parameter.getValueStart() < 0 or parameter.getValueEnd() < 0:
+            located = self._locate_parameter(request, parameter)
+            if located is not None:
+                target = located
+        literal = target.getType() in (Parameter.PARAM_JSON, Parameter.PARAM_XML,
+                                       Parameter.PARAM_XML_ATTR, Parameter.PARAM_MULTIPART_ATTR)
+        value = parameter.getValue() if literal else self.urlEncode(parameter.getValue())
+        return self._replace_parameter(request, target, value)
 
     def removeParameter(self, request: bytes, parameter: Parameter) -> bytes:
-        return self._replace_parameter(request, parameter, "")
+        target = parameter
+        if target.getNameStart() < 0 or target.getValueEnd() < 0:
+            located = self._locate_parameter(request, target)
+            if located is not None:
+                target = located
+        if target.getType() in (Parameter.PARAM_URL, Parameter.PARAM_BODY):
+            start, end = target.getNameStart(), target.getValueEnd()
+            if 0 <= start <= end <= len(request):
+                remove_start, remove_end = start, end
+                if remove_end < len(request) and request[remove_end:remove_end + 1] == b"&":
+                    remove_end += 1
+                elif remove_start > 0 and request[remove_start - 1:remove_start] == b"&":
+                    remove_start -= 1
+                return _refresh_content_length(request[:remove_start] + request[remove_end:])
+        if target.getType() == Parameter.PARAM_COOKIE:
+            start, end = target.getNameStart(), target.getValueEnd()
+            if 0 <= start <= end <= len(request):
+                remove_start, remove_end = start, end
+                if remove_end < len(request) and request[remove_end:remove_end + 1] == b";":
+                    remove_end += 1
+                    while remove_end < len(request) and request[remove_end] in (0x20, 0x09):
+                        remove_end += 1
+                elif remove_start > 0 and request[remove_start - 1:remove_start] == b";":
+                    remove_start -= 1
+                    while remove_start > 0 and request[remove_start - 1] in (0x20, 0x09):
+                        remove_start -= 1
+                else:
+                    probe = remove_start
+                    while probe > 0 and request[probe - 1] in (0x20, 0x09):
+                        probe -= 1
+                    if probe > 0 and request[probe - 1:probe] == b";":
+                        remove_start = probe - 1
+                        while remove_start > 0 and request[remove_start - 1] in (0x20, 0x09):
+                            remove_start -= 1
+                return _refresh_content_length(request[:remove_start] + request[remove_end:])
+        return self._replace_parameter(request, target, "")
+
+    def _locate_parameter(self, request: bytes, parameter: Parameter):
+        for candidate in self.analyzeRequest(request).getParameters():
+            if (candidate.getName() == parameter.getName()
+                    and candidate.getType() == parameter.getType()):
+                return candidate
+        return None
 
     def _replace_parameter(self, request: bytes, parameter: Parameter, value: str) -> bytes:
         start, end = parameter.getValueStart(), parameter.getValueEnd()
         if start < 0 or end < start or end > len(request):
             return request
         result = request[:start] + value.encode("latin-1") + request[end:]
-        offset = _body_offset(result)
-        head, body = _text(result[:offset]), _text(result[offset:])
-        head = re.sub(r"(?im)^(Content-Length:)\s*\d+",
-                      rf"\1 {len(body.encode('latin-1'))}", head)
-        return (head + body).encode("latin-1")
+        return _refresh_content_length(result)
 
     def toggleRequestMethod(self, request: bytes) -> bytes:
         text = _text(request)
@@ -789,10 +1040,14 @@ class BurpExtenderCallbacks:
     def registerProxyListener(self, listener) -> None:
         if listener not in self.proxy_listeners:
             self.proxy_listeners.append(listener)
+            self._transport.notify("set_proxy_listener_count",
+                                   {"count": len(self.proxy_listeners)})
 
     def removeProxyListener(self, listener) -> None:
         if listener in self.proxy_listeners:
             self.proxy_listeners.remove(listener)
+            self._transport.notify("set_proxy_listener_count",
+                                   {"count": len(self.proxy_listeners)})
 
     def getProxyListeners(self):
         return list(self.proxy_listeners)

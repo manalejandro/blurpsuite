@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import unittest
 from typing import Any
@@ -132,14 +131,20 @@ def events(result) -> list[dict[str, Any]]:
     return [json.loads(line) for line in result.log.splitlines() if line.strip()]
 
 
+def replies(result) -> list[dict[str, Any]]:
+    """Protocol frames that answer a request, excluding notifications."""
+    return [frame for frame in result.frames if "id" in frame]
+
+
 class ProxyHandlerTests(unittest.TestCase):
     def test_request_message_is_rewritten_and_returned_only_when_changed(self):
         result = run_bridge(REQUEST_REWRITER, [proxy_params(
             is_request=True, message=encode(RAW_REQUEST.encode("latin-1")))])
 
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(len(result.frames), 1)
-        reply = result.frames[0]
+        answers = replies(result)
+        self.assertEqual(len(answers), 1)
+        reply = answers[0]
         self.assertEqual(reply["id"], 1)
         self.assertEqual(reply["result"]["action"], 0)
         self.assertFalse(reply["result"]["drop"])
@@ -158,7 +163,7 @@ class ProxyHandlerTests(unittest.TestCase):
         result = run_bridge(RESPONSE_RELABELER, [proxy_params(
             is_request=False, message=encode(RAW_RESPONSE.encode("latin-1")))])
 
-        reply = result.frames[0]
+        reply = replies(result)[0]
         self.assertEqual(reply["result"]["action"], 3)
         self.assertTrue(reply["result"]["drop"])
         self.assertEqual(reply["result"]["comment"],
@@ -180,11 +185,12 @@ class ProxyHandlerTests(unittest.TestCase):
         result = run_bridge(FLAKY_LISTENER, inbound)
 
         self.assertEqual(result.returncode, 0)
-        self.assertEqual([frame["id"] for frame in result.frames], [11, 12])
-        self.assertEqual(result.frames[0]["result"]["action"], 0)
-        self.assertNotIn("comment", result.frames[0]["result"])
-        self.assertEqual(result.frames[1]["result"]["comment"], "handled")
-        self.assertEqual(result.frames[1]["result"]["action"], 0)
+        answers = replies(result)
+        self.assertEqual([frame["id"] for frame in answers], [11, 12])
+        self.assertEqual(answers[0]["result"]["action"], 0)
+        self.assertNotIn("comment", answers[0]["result"])
+        self.assertEqual(answers[1]["result"]["comment"], "handled")
+        self.assertEqual(answers[1]["result"]["action"], 0)
         self.assertIn("processProxyMessage listener failed: listener boom", result.stderr)
 
     def test_extension_can_call_host_while_proxy_request_is_being_handled(self):
@@ -197,6 +203,8 @@ class ProxyHandlerTests(unittest.TestCase):
 
         self.assertEqual(events(result), [{"inScope": True}])
         self.assertEqual(result.frames, [
+            {"jsonrpc": "2.0", "method": "set_proxy_listener_count",
+             "params": {"count": 1}},
             {"jsonrpc": "2.0", "method": "print_output",
              "params": {"message": "Python listener ready"}},
             {"jsonrpc": "2.0", "id": 1, "method": "is_in_scope",
@@ -313,6 +321,8 @@ class ExtensionInfoTests(unittest.TestCase):
             {"id": 9, "method": "get_extension_info", "params": {}}])
 
         self.assertEqual(result.frames, [
+            {"jsonrpc": "2.0", "method": "set_proxy_listener_count",
+             "params": {"count": 1}},
             {"jsonrpc": "2.0", "method": "set_http_listener_count",
              "params": {"count": 1}},
             {"jsonrpc": "2.0", "method": "set_scope_listener_count",
@@ -327,6 +337,8 @@ class ExtensionInfoTests(unittest.TestCase):
         result = run_bridge(INFO_EXTENSION, [
             {"id": 8, "method": "does_not_exist", "params": {}}])
         self.assertEqual(result.frames, [
+            {"jsonrpc": "2.0", "method": "set_proxy_listener_count",
+             "params": {"count": 1}},
             {"jsonrpc": "2.0", "method": "set_http_listener_count",
              "params": {"count": 1}},
             {"jsonrpc": "2.0", "method": "set_scope_listener_count",

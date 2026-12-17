@@ -166,6 +166,103 @@ class HelpersTests(unittest.TestCase):
         self.assertTrue(self.helpers.buildHttpRequest(
             "https://example.test:8443/a?b=c").startswith(
                 b"GET /a?b=c HTTP/1.1\r\nHost: example.test:8443\r\n"))
+        self.assertIn(b"\r\nHost: example.test:80\r\n",
+                      self.helpers.buildHttpRequest("https://example.test:80/a"))
+
+    def test_valueless_query_parameters_are_reported(self):
+        parsed = self.helpers.analyzeRequest(
+            b"GET /?flag&a=1 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        values = {parameter.getName(): parameter.getValue()
+                  for parameter in parsed.getParameters()}
+        self.assertEqual(values["flag"], "")
+        self.assertEqual(values["a"], "1")
+
+    def test_query_parameters_stop_at_request_line(self):
+        request = (b"GET /search?q=hello&lang=en HTTP/1.1\r\n"
+                   b"Host: example.test\r\n\r\n")
+        parsed = self.helpers.analyzeRequest(request)
+        values = {parameter.getName(): parameter.getValue()
+                  for parameter in parsed.getParameters()}
+        self.assertEqual(values["q"], "hello")
+        self.assertEqual(values["lang"], "en")
+
+    def test_parameters_expose_offsets_for_removal(self):
+        request = b"GET /search?a=1&b=2&c=3 HTTP/1.1\r\nHost: example.test\r\n\r\n"
+        parameters = {parameter.getName(): parameter
+                      for parameter in self.helpers.analyzeRequest(request).getParameters()}
+        self.assertTrue(all(parameter.getNameStart() >= 0
+                            for parameter in parameters.values()))
+        self.assertEqual(self.helpers.removeParameter(request, parameters["b"]),
+                         b"GET /search?a=1&c=3 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        self.assertEqual(self.helpers.removeParameter(request, parameters["a"]),
+                         b"GET /search?b=2&c=3 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        self.assertEqual(self.helpers.removeParameter(request, parameters["c"]),
+                         b"GET /search?a=1&b=2 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        self.assertEqual(self.helpers.removeParameter(
+            request, self.helpers.buildParameter("b", "2", burp_api.Parameter.PARAM_URL)),
+            b"GET /search?a=1&c=3 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+
+    def test_remove_body_parameter_updates_content_length(self):
+        request = (b"POST /save HTTP/1.1\r\nHost: example.test\r\n"
+                   b"Content-Type: application/x-www-form-urlencoded\r\n"
+                   b"Content-Length: 7\r\n\r\na=1&b=2")
+        parameters = {parameter.getName(): parameter
+                      for parameter in self.helpers.analyzeRequest(request).getParameters()}
+        updated = self.helpers.removeParameter(request, parameters["b"])
+        self.assertTrue(updated.endswith(b"\r\n\r\na=1"), updated)
+        self.assertIn(b"Content-Length: 3", updated)
+
+    def test_json_parameters_keep_literal_values_and_offsets(self):
+        request = (b"POST /api HTTP/1.1\r\nHost: example.test\r\n"
+                   b"Content-Type: application/json\r\n\r\n"
+                   b'{"q":"x+y","pct":"50%25"}')
+        parameters = {parameter.getName(): parameter
+                      for parameter in self.helpers.analyzeRequest(request).getParameters()}
+        self.assertEqual(parameters["q"].getValue(), "x+y")
+        self.assertEqual(parameters["pct"].getValue(), "50%25")
+        self.assertTrue(all(parameter.getValueStart() >= 0
+                            for parameter in parameters.values()))
+        updated = self.helpers.updateParameter(
+            request, self.helpers.buildParameter("q", "new value",
+                                                 burp_api.Parameter.PARAM_JSON))
+        self.assertIn(b'"q":"new value"', updated)
+
+    def test_xml_parameters_are_extracted(self):
+        request = (b"POST /api HTTP/1.1\r\nHost: example.test\r\n"
+                   b"Content-Type: application/xml\r\n\r\n"
+                   b"<root><name>Alice</name></root>")
+        parameters = {parameter.getName(): parameter.getValue()
+                      for parameter in self.helpers.analyzeRequest(request).getParameters()}
+        self.assertEqual(parameters["name"], "Alice")
+
+    def test_cookie_parameters_are_parsed_and_removable(self):
+        request = (b"GET / HTTP/1.1\r\nHost: example.test\r\n"
+                   b"Cookie: session=abc; theme=dark\r\n\r\n")
+        parameters = {parameter.getName(): parameter
+                      for parameter in self.helpers.analyzeRequest(request).getParameters()}
+        self.assertEqual(parameters["session"].getValue(), "abc")
+        self.assertEqual(parameters["theme"].getType(),
+                         burp_api.Parameter.PARAM_COOKIE)
+        self.assertEqual(self.helpers.removeParameter(request, parameters["session"]),
+                         b"GET / HTTP/1.1\r\nHost: example.test\r\n"
+                         b"Cookie: theme=dark\r\n\r\n")
+        self.assertEqual(self.helpers.removeParameter(request, parameters["theme"]),
+                         b"GET / HTTP/1.1\r\nHost: example.test\r\n"
+                         b"Cookie: session=abc\r\n\r\n")
+
+    def test_add_structured_parameters_keep_syntax_valid(self):
+        json = (b"POST /api HTTP/1.1\r\nHost: example.test\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}")
+        updated = self.helpers.addParameter(
+            json, self.helpers.buildParameter("q", "2", burp_api.Parameter.PARAM_JSON))
+        self.assertTrue(updated.endswith(b'{"a":1,"q":"2"}'), updated)
+        self.assertIn(b"Content-Length: 15", updated)
+
+        xml = (b"POST /api HTTP/1.1\r\nHost: example.test\r\n"
+               b"Content-Type: application/xml\r\nContent-Length: 13\r\n\r\n<root></root>")
+        updated = self.helpers.addParameter(
+            xml, self.helpers.buildParameter("name", "Alice", burp_api.Parameter.PARAM_XML))
+        self.assertTrue(updated.endswith(b"<root><name>Alice</name></root>"), updated)
 
     def test_analyze_request_with_service(self):
         parsed = self.helpers.analyzeRequest(

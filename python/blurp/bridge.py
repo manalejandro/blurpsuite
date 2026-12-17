@@ -74,6 +74,10 @@ class Transport:
         self._listeners: dict[str, Any] = {}
         self._next_id_lock = threading.Lock()
         self._pipe_lock = threading.Lock()
+        # Only one thread may read the host pipe at a time. Without this a
+        # background extension thread can steal a reply another thread is
+        # waiting for (or split lines between readers).
+        self._read_lock = threading.RLock()
         # Hold the protocol stream: an extension that reassigns sys.stdout
         # must not be able to redirect JSON-RPC frames away from the host.
         current = sys.stdout
@@ -86,10 +90,17 @@ class Transport:
             self._next_id += 1
         message = {"jsonrpc": "2.0", "id": request_id, "method": method,
                    "params": params or {}}
-        self._send(message)
-        while request_id not in self._pending:
-            self._read_one()
-        result = self._pending.pop(request_id)
+        try:
+            self._send(message)
+            while True:
+                with self._read_lock:
+                    if request_id in self._pending:
+                        break
+                    self._read_one()
+            result = self._pending.pop(request_id)
+        except BaseException:
+            self._pending.pop(request_id, None)
+            raise
         if "error" in result:
             error = result["error"]
             # The Java host sends the error as a string; JSON-RPC also allows
@@ -153,7 +164,8 @@ class Transport:
 
     def serve(self) -> None:
         while not self.closed:
-            self._read_one()
+            with self._read_lock:
+                self._read_one()
 
 
 def load_extension(path: Path):

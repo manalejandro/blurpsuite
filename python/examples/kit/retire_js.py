@@ -11,9 +11,9 @@ import re
 from collections import OrderedDict
 
 try:
-    from .common import body_of, bounded_add, enabled, report, setting
+    from .common import body_of, bounded_add, enabled, report
 except ImportError:
-    from common import body_of, bounded_add, enabled, report, setting
+    from common import body_of, bounded_add, enabled, report
 
 from burp import IBurpExtender, IHttpListener
 

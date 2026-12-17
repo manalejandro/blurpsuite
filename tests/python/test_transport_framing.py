@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import sys
 import threading
+import time
 import unittest
 from typing import Any, Callable
 from unittest import mock
@@ -80,6 +81,51 @@ class TransportFramingTests(unittest.TestCase):
             transport.notify("ping", {})
         self.assertEqual(len(parse_frames(pipe.getvalue())), 1)
         self.assertEqual(hijacked.getvalue(), "")
+
+    def test_concurrent_calls_serialize_stream_reads(self):
+        class GuardedInput:
+            def __init__(self, text):
+                self._stream = io.StringIO(text)
+                self._guard = threading.Lock()
+                self._inside = 0
+                self.overlap = False
+
+            def readline(self):
+                with self._guard:
+                    self._inside += 1
+                    if self._inside > 1:
+                        self.overlap = True
+                try:
+                    time.sleep(0.002)
+                    return self._stream.readline()
+                finally:
+                    with self._guard:
+                        self._inside -= 1
+
+        guarded = GuardedInput("".join(
+            frame({"id": number, "result": {"n": number}}) for number in (1, 2)))
+        stdout = io.StringIO()
+        transport = Transport()
+        results: list[int] = []
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                results.append(transport.call("work")["n"])
+            except BaseException as exc:  # noqa: BLE001 - test reports any failure
+                errors.append(exc)
+
+        with mock.patch.object(sys, "stdin", guarded), mock.patch.object(sys, "stdout", stdout):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), [1, 2])
+        self.assertEqual(len(parse_frames(stdout.getvalue())), 2)
+        self.assertFalse(guarded.overlap, "two threads read the RPC stream at once")
 
     def test_concurrent_notifications_are_whole_frames(self):
         pipe = io.StringIO()
